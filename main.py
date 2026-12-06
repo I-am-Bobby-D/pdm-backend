@@ -63,7 +63,7 @@ def create_part(body: NewPart,
 		 "ON CONFLICT(prefix) DO NOTHING"), {"p": prefix})
 
 	n = session.execute(text("UPDATE counter "
-			       	 "SET next_value = next_value + 1"
+			       	 "SET next_value = next_value + 1 "
 				 "WHERE prefix = :p "
 				 "RETURNING next_value - 1"
 				),
@@ -201,16 +201,6 @@ def download(number: str, v: int, which: str, user: User = Depends(current_user)
 		raise HTTPException(404, "No such file")
 	return FileResponse(path_for(digest),
 	filename=f"{number}_{slug(part.description)}{ext}")
-
-
-@app.post("/parts/{number}/undo-checkout")
-def undo_checkout(number: str, user: User = Depends(require(*EDITORS)),
-                  session: Session = Depends(get_session)):
-        lock = session.get(Lock, number)
-        if lock and lock.holder == user.login:
-                session.delete(lock)
-                session.commit()
-        return {"locked_by": None}
 
 @app.get("/parts/{number}/versions/{v}/{which}")
 def download(number: str, v: int, which: str, user: User = Depends(current_user),
