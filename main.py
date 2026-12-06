@@ -184,24 +184,6 @@ def versions(number: str, user: User = Depends(current_user),
 	return session.exec(select(Version).where(Version.part_number == number)
 		.order_by(Version.number.desc())).all()
 
-
-@app.get("/parts/{number}/versions/{v}/{which}")
-def download(number: str, v: int, which: str, user: User = Depends(current_user),
-	    session: Session = Depends(get_session)):
-	part = session.get(Part, number)
-	ver = session.exec(select(Version).where(Version.part_numbert == number, Version.number == v)).first()
-
-	if not part or not ver:
-		raise HTTPException(404, "No such part or version")
-	if which == "native":
-		digest, ext = ver.native_sha256, ".SLDASM" if part.kind == "assembly" else ".SLDPRT"
-	elif which == "step" and ver.step_sha256:
-		digest, ext = ver.step_sha256, ".step"
-	else:
-		raise HTTPException(404, "No such file")
-	return FileResponse(path_for(digest),
-	filename=f"{number}_{slug(part.description)}{ext}")
-
 @app.get("/parts/{number}/versions/{v}/{which}")
 def download(number: str, v: int, which: str, user: User = Depends(current_user),
 	session: Session = Depends(get_session)):

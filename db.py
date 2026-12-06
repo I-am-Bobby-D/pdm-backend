@@ -1,9 +1,13 @@
 import os
+
 from sqlalchemy import event
 from sqlmodel import Session, create_engine
 
 # Local default: ./pdm.db next to the code. In Docker this is set to /data/pdm.db.
-DB_URL = os.environ.get("DB_URL", "sqlite:////opt/pdm-api/pdm.db")
+DB_URL = os.environ.get(
+	"DB_URL",
+	"sqlite:////opt/pdm-api/pdm.db"
+	)
 
 # check_same_thread=False: FastAPI serves requests on several threads.
 engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
