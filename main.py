@@ -76,6 +76,7 @@ def create_part(body: NewPart,
 		subassembly=body.subassembly,
 		kind=body.kind, description=body.description,
 		created_by=user.login))
+	session.flush() # Insert the part before its dependent checkout lock.
 
 	# Creator holds until first check-in
 	session.add(Lock(part_number=number, holder=user.login))
