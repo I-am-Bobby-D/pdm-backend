@@ -45,3 +45,6 @@ logs/
 .envrc
 *.env
 !.env.example
+
+# .ini
+*.ini
