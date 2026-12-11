@@ -2,3 +2,4 @@ fastapi
 uvicorn[standard]
 sqlmodel
 python-multipart
+alembic>=1.16,<2

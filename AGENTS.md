@@ -3,8 +3,8 @@
 ## Architecture
 
 - `main.py` exposes `main:app`, a FastAPI application for parts, checkout and check-in, version downloads, and bill of materials (BOM) lookups. Part creation reserves a number and locks the part in one database transaction. Check-in commits the version, assembly BOM changes, and lock removal together.
-- `db.py` provides request-scoped SQLModel sessions backed by SQLite with WAL, foreign keys, and a busy timeout. `models.py` defines users, counters, parts, versions, checkout locks, and BOM links. Importing `main.py` creates missing tables.
-- `auth.py` resolves `Tailscale-User-Login` against registered users and limits write endpoints to `engineer` and `lead`. `DEV_USER` is a fallback only under `PDM_ENV=development` or `PDM_ENV=test`. `add_user.py` creates tables and inserts or updates a registered user in the configured database.
+- `db.py` provides request-scoped SQLModel sessions backed by SQLite with WAL, foreign keys, and a busy timeout. `models.py` defines users, counters, parts, versions, checkout locks, and BOM links. Apply Alembic migrations with an explicit `DB_URL` before starting the API.
+- `auth.py` resolves `Tailscale-User-Login` against registered users and limits write endpoints to `engineer` and `lead`. `DEV_USER` is a fallback only under `PDM_ENV=development` or `PDM_ENV=test`. `add_user.py` inserts or updates a registered user in the configured database.
 - `storage.py` streams CAD uploads into a SHA-256-addressed vault at `objects/<first-two-hex>/<digest>`. Versions store the hashes for the native file and optional STEP file.
 
 ## Development rules

@@ -51,3 +51,4 @@ logs/
 
 # .ini
 *.ini
+!/alembic.ini

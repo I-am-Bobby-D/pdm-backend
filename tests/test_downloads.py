@@ -74,3 +74,44 @@ def test_http_routes_are_registered_once(client):
 
     assert registrations["GET", "/parts/{number}/versions/{v}/{which}"] == 1
     assert {route: count for route, count in registrations.items() if count > 1} == {}
+
+
+def test_organization_uses_persisted_names_and_preserves_part_response(client, checked_in_part):
+    from sqlmodel import Session
+
+    from db import engine
+    from models import Part, Project, Subassembly
+
+    with Session(engine) as session:
+        session.add(Project(code="CUSTOM", name="Custom Project"))
+        session.flush()
+        session.add(Subassembly(project_code="CUSTOM", name="Custom group", folder_slug="Stored-folder"))
+        part = session.get(Part, checked_in_part)
+        part.description = "Updated description"
+        session.commit()
+
+    projects = client.get("/projects", headers=ENGINEER_HEADERS).json()
+    assert projects["GB4"] == ["Pan base", "Tilt mechanism", "Laser mount"]
+    assert projects["CUSTOM"] == ["Custom group"]
+    created = client.post(
+        "/parts", headers=ENGINEER_HEADERS,
+        json={
+            "project": "CUSTOM", "category": "MEC", "subassembly": "Custom group",
+            "kind": "assembly", "description": "Fixture ++ frame",
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json() == {
+        "number": "CUSTOM-MEC-0001",
+        "file_name": "CUSTOM-MEC-0001_Fixture-frame",
+        "folder": "CUSTOM/Stored-folder",
+    }
+    expected_fields = {"number", "project", "subassembly", "kind", "description", "created_by", "created_at"}
+    detail = client.get(f"/parts/{checked_in_part}", headers=ENGINEER_HEADERS)
+    assert set(detail.json()["part"]) == expected_fields
+    search = client.get("/parts", headers=ENGINEER_HEADERS, params={"q": checked_in_part})
+    assert set(search.json()[0]) == expected_fields
+    download = client.get(f"/parts/{checked_in_part}/versions/1/native", headers=ENGINEER_HEADERS)
+    assert download.headers["content-disposition"] == (
+        f'attachment; filename="{checked_in_part}_Download-bracket.SLDPRT"'
+    )

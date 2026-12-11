@@ -1,5 +1,4 @@
 import json
-import re
 from contextlib import contextmanager
 from sqlite3 import SQLITE_BUSY, SQLITE_LOCKED
 from typing import Optional
@@ -9,18 +8,16 @@ from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlmodel import Session, SQLModel, select
 from auth import current_user, require
-from db import engine, get_session
-from models import BomLink, Counter, Lock, Part, User, Version # noqa: F401 (Counter registers its table)
+from db import get_session
+from models import BomLink, Category, Lock, Part, Project, Subassembly, User, Version
+from naming import slug
 from storage import path_for, store
 
 
-SQLModel.metadata.create_all(engine) # creates missing tables on startup
 app = FastAPI(title="PDM API")
 
 EDITORS = ("engineer", "lead")
-CATEGORIES = {"MEC", "ASM", "ELE", "PUR"} # agree these with the team
-# Example structure; replace with the real projects and subassemblies.
-PROJECTS = {"GB4": ["Pan base", "Tilt mechanism", "Laser mount"]}
+INTERNAL_PART_FIELDS = {"category", "file_stem"}
 
 class NewPart(SQLModel):
 	project: str
@@ -29,8 +26,9 @@ class NewPart(SQLModel):
 	kind: str # "part" or "assembly"
 	description: str
 
-def slug(s: str) -> str:
-	return re.sub(r"[^A-Za-z0-9]+", "-", s).strip("-")
+class CategoryResponse(SQLModel):
+	code: str
+	name: str
 
 @contextmanager
 def lock_transaction(session: Session):
@@ -58,19 +56,34 @@ def me(user: User = Depends(current_user)):
 	return user
 
 @app.get("/projects")
-def projects(user: User = Depends(current_user)):
-	return PROJECTS
+def projects(user: User = Depends(current_user), session: Session = Depends(get_session)):
+	result = {}
+	# Rowid preserves the seeded subassembly order in the legacy response.
+	rows = select(Project.code, Subassembly.name).outerjoin(Subassembly).order_by(
+		Project.code, text("subassembly.rowid"))
+	for code, name in session.exec(rows):
+		names = result.setdefault(code, [])
+		if name is not None:
+			names.append(name)
+	return result
+
+@app.get("/categories")
+def categories(user: User = Depends(current_user),
+	       session: Session = Depends(get_session)) -> list[CategoryResponse]:
+	return [CategoryResponse(code=code, name=name)
+		for code, name in session.exec(select(Category.code, Category.name).order_by(Category.code))]
 
 @app.post("/parts", status_code=201)
 def create_part(body: NewPart,
 		user: User = Depends(require(*EDITORS)),
 		session: Session = Depends(get_session)):
 
-	if body.project not in PROJECTS:
+	if session.get(Project, body.project) is None:
 		raise HTTPException(400, "Unknown project")
-	if body.subassembly not in PROJECTS[body.project]:
+	subassembly = session.get(Subassembly, (body.project, body.subassembly))
+	if subassembly is None:
 		raise HTTPException(400, "Unknown subassembly")
-	if body.category not in CATEGORIES:
+	if session.get(Category, body.category) is None:
 		raise HTTPException(400, "Unknown category")
 	if body.kind not in ("part", "assembly"):
 		raise HTTPException(400, "Unknown kind")
@@ -90,9 +103,11 @@ def create_part(body: NewPart,
 				).scalar_one()
 
 	number = f"{prefix}-{n:04d}"
+	file_stem = f"{number}_{slug(body.description)}"
+	folder = f"{body.project}/{subassembly.folder_slug}"
 
 	session.add(Part(number=number, project=body.project,
-		subassembly=body.subassembly,
+		subassembly=body.subassembly, category=body.category, file_stem=file_stem,
 		kind=body.kind, description=body.description,
 		created_by=user.login))
 	session.flush() # Insert the part before its dependent checkout lock.
@@ -101,8 +116,8 @@ def create_part(body: NewPart,
 	session.add(Lock(part_number=number, holder=user.login))
 	session.commit()
 	return {"number": number,
-		"file_name": f"{number}_{slug(body.description)}",
-		"folder": f"{body.project}/{slug(body.subassembly)}"}
+		"file_name": file_stem,
+		"folder": folder}
 
 @app.get("/parts")
 def search(q: str = "", project: Optional[str] = None,
@@ -114,7 +129,8 @@ def search(q: str = "", project: Optional[str] = None,
 			Part.description.contains(q)))
 	if project:
 		stmt = stmt.where(Part.project == project)
-	return session.exec(stmt.order_by(Part.number).limit(50)).all()
+	return [part.model_dump(exclude=INTERNAL_PART_FIELDS)
+		for part in session.exec(stmt.order_by(Part.number).limit(50))]
 
 @app.get("/parts/{number}")
 def get_part(number: str, user: User = Depends(current_user),
@@ -126,7 +142,8 @@ def get_part(number: str, user: User = Depends(current_user),
 	latest = session.exec(select(func.max(Version.number))
 		.where(Version.part_number == number)).one()
 
-	return {"part": part, "locked_by": lock.holder if lock else None, "latest_version": latest}
+	return {"part": part.model_dump(exclude=INTERNAL_PART_FIELDS),
+		"locked_by": lock.holder if lock else None, "latest_version": latest}
 
 @app.post("/parts/{number}/checkout")
 def checkout(number: str, user: User = Depends(require(*EDITORS)),
@@ -223,7 +240,7 @@ def download(number: str, v: int, which: str, user: User = Depends(current_user)
 	else:
 		raise HTTPException(404, "No such file")
 	return FileResponse(path_for(digest),
-		filename=f"{number}_{slug(part.description)}{ext}")
+		filename=f"{part.file_stem}{ext}")
 
 @app.get("/parts/{number}/where-used")
 def where_used(number: str, user: User = Depends(current_user),

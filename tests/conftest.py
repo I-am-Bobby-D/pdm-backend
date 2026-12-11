@@ -1,8 +1,9 @@
 import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 import pytest
 
@@ -31,12 +32,22 @@ def test_env():
             yield os.environ.copy()
 
 
-@pytest.fixture(scope="session")
-def client(test_env):
-    preloaded = {"main", "db", "auth", "models", "storage"} & sys.modules.keys()
-    if preloaded:
-        pytest.fail(f"Application modules imported before test setup: {sorted(preloaded)}")
+@pytest.fixture
+def migrated_db(test_env):
+    root = Path(mkdtemp(prefix="fresh-", dir=Path(test_env["VAULT_DIR"]).parent))
+    vault = root / "vault"
+    vault.mkdir()
+    path = root / "pdm.db"
+    env = {**test_env, "DB_URL": f"sqlite:///{path}", "VAULT_DIR": str(vault)}
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=REPO_ROOT, env=env, check=True, timeout=30,
+    )
+    return path, env
 
+
+@pytest.fixture(scope="session")
+def testclient_socket():
     # Asyncio uses a socket pair to wake TestClient's event loop from another
     # thread. A blocked send can leave the blocking portal waiting indefinitely.
     try:
@@ -44,8 +55,17 @@ def client(test_env):
         with sender, receiver:
             sender.sendall(b"\0")
     except PermissionError as exc:
-        pytest.fail(f"TestClient requires local socket-pair I/O: {exc}", pytrace=False)
+        pytest.skip(f"Blocked: TestClient requires local socket-pair I/O: {exc}")
 
+
+@pytest.fixture(scope="session")
+def client(test_env, testclient_socket):
+    preloaded = {"main", "db", "auth", "models", "storage"} & sys.modules.keys()
+    if preloaded:
+        pytest.fail(f"Application modules imported before test setup: {sorted(preloaded)}")
+
+    from alembic import command
+    from alembic.config import Config
     from fastapi.testclient import TestClient
     from sqlmodel import Session
 
@@ -53,11 +73,12 @@ def client(test_env):
     from storage import VAULT
 
     try:
-        # main creates tables on import, so validate both paths first.
         if engine.url.render_as_string() != test_env["DB_URL"]:
             pytest.fail("The application engine is not configured for the test database")
         if VAULT.resolve() != Path(test_env["VAULT_DIR"]):
             pytest.fail("The application vault is not configured for the test vault")
+
+        command.upgrade(Config(str(REPO_ROOT / "alembic.ini")), "head")
 
         from main import app
         from models import User
