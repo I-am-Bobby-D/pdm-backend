@@ -1,10 +1,12 @@
 import json
 import re
+from contextlib import contextmanager
+from sqlite3 import SQLITE_BUSY, SQLITE_LOCKED
 from typing import Optional
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import func, or_, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlmodel import Session, SQLModel, select
 from auth import current_user, require
 from db import engine, get_session
@@ -29,6 +31,23 @@ class NewPart(SQLModel):
 
 def slug(s: str) -> str:
 	return re.sub(r"[^A-Za-z0-9]+", "-", s).strip("-")
+
+@contextmanager
+def lock_transaction(session: Session):
+	# Reserve SQLite's writer slot before reading the current lock state.
+	try:
+		session.execute(text("BEGIN IMMEDIATE"))
+		yield
+		session.commit()
+	except OperationalError as exc:
+		# Extended SQLite result codes carry the primary code in the low byte.
+		code = getattr(exc.orig, "sqlite_errorcode", 0)
+		if (code & 0xff) in (SQLITE_BUSY, SQLITE_LOCKED):
+			raise HTTPException(503, "Database is busy", headers={"Retry-After": "1"}) from exc
+		raise
+	finally:
+		if session.in_transaction():
+			session.rollback()
 
 @app.get("/health")
 def health():
@@ -112,17 +131,16 @@ def get_part(number: str, user: User = Depends(current_user),
 @app.post("/parts/{number}/checkout")
 def checkout(number: str, user: User = Depends(require(*EDITORS)),
 	      session: Session = Depends(get_session)):
-	if not session.get(Part, number):
-		raise HTTPException(404, "Unknown part")
-	try:
-		session.add(Lock(part_number=number, holder=user.login))
-		session.commit() # "Primary key lets only one lock row exist
-	except IntegrityError:
-		session.rollback()
+	login = user.login
+	with lock_transaction(session):
+		if not session.get(Part, number):
+			raise HTTPException(404, "Unknown part")
 		lock = session.get(Lock, number)
-		if lock and lock.holder != user.login:
+		if lock is None:
+			session.add(Lock(part_number=number, holder=login))
+		elif lock.holder != login:
 			raise HTTPException(409, f"Checked out by {lock.holder}")
-	return {"locked_by": user.login}
+	return {"locked_by": login}
 
 @app.post("/parts/{number}/checkin")
 def checkin(number: str,
@@ -172,10 +190,15 @@ def checkin(number: str,
 @app.post("/parts/{number}/undo-checkout")
 def undo_checkout(number: str, user: User = Depends(require(*EDITORS)),
 		  session: Session = Depends(get_session)):
-	lock = session.get(Lock, number)
-	if lock and lock.holder == user.login:
-		session.delete(lock)
-		session.commit()
+	login = user.login
+	with lock_transaction(session):
+		if not session.get(Part, number):
+			raise HTTPException(404, "Unknown part")
+		lock = session.get(Lock, number)
+		if lock is not None:
+			if lock.holder != login:
+				raise HTTPException(403, f"Checked out by {lock.holder}")
+			session.delete(lock)
 	return {"locked_by": None}
 
 
