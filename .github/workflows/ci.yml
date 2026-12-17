@@ -1,0 +1,67 @@
+name: PDM CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PDM tests (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install and verify test dependencies
+        id: dependencies
+        run: |
+          python -m pip install -r requirements-test.txt
+          python -m pip check
+
+      - name: Run pytest and write JUnit report
+        id: pytest
+        run: python -m pytest -ra --junitxml="$RUNNER_TEMP/pytest.xml"
+
+      - name: Fail on skipped tests
+        run: |
+          python - "$RUNNER_TEMP/pytest.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          report = ElementTree.parse(sys.argv[1])
+          skipped = report.findall('.//testcase/skipped')
+          if skipped:
+              raise SystemExit(f'{len(skipped)} required test(s) skipped. See the pytest log and report.')
+          PY
+
+      - name: Verify Alembic schema
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          test_root=$(mktemp -d "$PWD/.pdm-test.XXXXXX")
+          export DB_URL="sqlite:///$test_root/pdm.db"
+          export VAULT_DIR="$test_root/vault"
+          export PDM_ENV=test
+          unset DEV_USER
+          mkdir "$VAULT_DIR"
+          python -m alembic upgrade head
+          python -m alembic check
+
+      - name: Upload pytest report
+        if: ${{ always() && (steps.pytest.outcome == 'success' || steps.pytest.outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pytest-report
+          path: ${{ runner.temp }}/pytest.xml
+          if-no-files-found: error
