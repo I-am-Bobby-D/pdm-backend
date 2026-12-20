@@ -46,6 +46,13 @@ def current_user(
 
 	return user
 
+
+def require_admin(user: User = Depends(current_user)) -> User:
+	if not user.is_admin:
+		raise HTTPException(403, "Administrator access required")
+	return user
+
+
 def require(*roles):
 #Use as Depends(require("engineer", "lead")) to restrict an endpoint.
 	def check(user: User = Depends(current_user)) -> User:

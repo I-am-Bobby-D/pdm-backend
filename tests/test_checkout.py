@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 from threading import Barrier
 
 import pytest
@@ -39,7 +40,7 @@ def read_lock(part):
 
 
 @pytest.fixture
-def part(client):
+def part(client, request):
     response = client.post(
         "/parts",
         headers={"Tailscale-User-Login": OWNER},
@@ -48,11 +49,11 @@ def part(client):
             "subassembly": "Pan base",
             "category": "MEC",
             "kind": "part",
-            "description": "Checkout test",
+            "description": request.node.name,
         },
     )
     assert response.status_code == 201, response.text
-    return response.json()["number"]
+    return response.json()["key"]
 
 
 @pytest.mark.parametrize("action", ["checkout", "undo-checkout"])
@@ -176,3 +177,76 @@ def test_checkout_does_not_mask_unexpected_integrity_failure(client, part):
         event.remove(Session, "before_flush", invalidate_new_lock)
 
     assert read_lock(part) is None
+
+
+def test_checkin_validation_and_versioned_children(client):
+    editor = {"Tailscale-User-Login": OWNER}
+    viewer = {"Tailscale-User-Login": VIEWER}
+
+    def create(category, kind, description):
+        response = client.post("/parts", headers=editor, json={
+            "project": "GB4", "subassembly": "Pan base", "category": category,
+            "kind": kind, "description": description,
+        })
+        assert response.status_code == 201, response.text
+        return response.json()["key"]
+
+    def checkin(key, children="[]", *, supplied_version=None):
+        data = {"children": children}
+        if supplied_version is not None:
+            data["version"] = supplied_version
+        return client.post(f"/parts/{key}/checkin", headers=editor,
+            data=data, files={"native": ("input.cad", key.encode())})
+
+    child = create("MEC", "part", "BOM child")
+    assembly = create("ASM", "assembly", "BOM frame")
+    assert client.post("/parts/UNKNOWN/checkin", headers=editor).status_code == 404
+    assert client.post(f"/parts/{assembly}/checkin", headers=editor).status_code == 422
+    assert checkin(assembly, supplied_version="").status_code == 422
+    assert checkin(assembly, supplied_version="1.0").status_code == 422
+    wrong_version = checkin(assembly, "{}", supplied_version=2)
+    assert wrong_version.status_code == 409
+    assert wrong_version.json()["detail"] == "Version 0001 expected, got 0002"
+    assert checkin(child).json()["version"] == 1
+
+    entry = {"child": child, "version": 1, "quantity": 2}
+    assert checkin(assembly, "").status_code == 400
+    for invalid in ({}, ["child"], [{}], [{**entry, "quantity": 0}], [entry, entry],
+                    [{**entry, "child": assembly}], [{**entry, "child": "UNKNOWN"}],
+                    [{**entry, "version": 3}]):
+        response = checkin(assembly, json.dumps(invalid))
+        assert response.status_code == 400, response.text
+    assert response.json()["detail"] == f"Child {child} version 0003 does not exist."
+    assert client.get(f"/parts/{assembly}/versions", headers=viewer).json() == []
+    assert read_lock(assembly)[0] == OWNER
+
+    response = checkin(assembly, json.dumps([entry]))
+    assert response.json() == {"version": 1, "file_name": f"{assembly}_BOM-frame"}
+    assert client.get(f"/parts/{child}/versions/1/children", headers=viewer).json() == []
+    assert client.get(f"/parts/{assembly}/versions/2/children", headers=viewer).status_code == 404
+    assert client.get(f"/parts/{assembly}/versions/1/children", headers=viewer).json() == [entry]
+    assert client.get(f"/parts/{child}/where-used", headers=viewer).json() == [
+        {"assembly": assembly, "assembly_version": 1, "child_version": 1, "quantity": 2}
+    ]
+    assert checkin(assembly, "{}").status_code == 409
+    assert lock_request(client, child, "checkout", OWNER).status_code == 200
+    assert checkin(child, supplied_version=2).json()["version"] == 2
+    assert lock_request(client, assembly, "checkout", OWNER).status_code == 200
+    revised = {**entry, "version": 2, "quantity": 3}
+    stale = checkin(assembly, json.dumps([revised]), supplied_version=1)
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == "Version 0002 expected, got 0001"
+    assert checkin(assembly, json.dumps([revised])).json() == {
+        "version": 2, "file_name": f"{assembly}_BOM-frame",
+    }
+    assert client.get(f"/parts/{assembly}/versions/1/children", headers=viewer).json() == [entry]
+    assert client.get(f"/parts/{assembly}/versions/2/children", headers=viewer).json() == [revised]
+    assert client.get(f"/parts/{child}/where-used", headers=viewer).json() == [
+        {"assembly": assembly, "assembly_version": 2, "child_version": 2, "quantity": 3}
+    ]
+    assert lock_request(client, assembly, "checkout", OWNER).status_code == 200
+    assert checkin(assembly).json()["version"] == 3
+    assert client.get(f"/parts/{assembly}/versions/3/children", headers=viewer).json() == []
+    assert client.get(f"/parts/{child}/where-used", headers=viewer).json() == []
+    download = client.get(f"/parts/{assembly}/versions/2/native", headers=viewer)
+    assert download.headers["content-disposition"] == f'attachment; filename="{assembly}_BOM-frame.SLDASM"'

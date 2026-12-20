@@ -17,6 +17,18 @@ USERS = (
 )
 
 
+def alembic(env, *args, check=True, capture_output=True):
+    try:
+        return subprocess.run(
+            [sys.executable, "-m", "alembic", *args],
+            cwd=REPO_ROOT, env=env, capture_output=capture_output, text=True,
+            check=check, timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        exc.add_note(f"Alembic {' '.join(args)} timed out for test database {env['DB_URL']}")
+        raise
+
+
 @pytest.fixture(scope="session")
 def test_env():
     with TemporaryDirectory(prefix=".pdm-test.", dir=REPO_ROOT) as directory:
@@ -39,10 +51,7 @@ def migrated_db(test_env):
     vault.mkdir()
     path = root / "pdm.db"
     env = {**test_env, "DB_URL": f"sqlite:///{path}", "VAULT_DIR": str(vault)}
-    subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        cwd=REPO_ROOT, env=env, check=True, timeout=30,
-    )
+    alembic(env, "upgrade", "head", capture_output=False)
     return path, env
 
 

@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Optional
-from sqlalchemy import CheckConstraint, ForeignKeyConstraint, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, ForeignKeyConstraint, String, UniqueConstraint, false
 from sqlmodel import Field, SQLModel
 
 
@@ -11,6 +11,7 @@ class User(SQLModel, table=True):
 	login: str = Field(primary_key=True) # Tailscale login
 	name: str
 	role: str # "viewer" | "engineer" | "lead"
+	is_admin: bool = Field(default=False, nullable=False, sa_column_kwargs={"server_default": false()})
 
 class Counter(SQLModel, table=True):
 	prefix: str = Field(primary_key=True) # e.g. "GB4-MEC"
@@ -39,7 +40,7 @@ class Part(SQLModel, table=True):
 		ForeignKeyConstraint(["project", "subassembly"],
 			["subassembly.project_code", "subassembly.name"], name="fk_part_subassembly"),
 	)
-	number: str = Field(primary_key=True) # e.g. "GB4-MEC-0042"; unique by definition
+	number: str = Field(primary_key=True) # Part key, e.g. "GB4-MEC-0001"
 	project: str
 	subassembly: str
 	kind: str # "part" | "assembly"
@@ -67,7 +68,17 @@ class Lock(SQLModel, table=True):
 	since: datetime = Field(default_factory=now)
 
 class BomLink(SQLModel, table=True):
-# One row per (assembly, child part). Powers "contains" and "where used".
-	parent: str = Field(primary_key=True, foreign_key="part.number")
-	child: str = Field(primary_key=True, foreign_key="part.number")
-	quantity: int = 1
+	__table_args__ = (
+		ForeignKeyConstraint(["parent", "parent_version"], ["version.part_number", "version.number"],
+			name="fk_bomlink_parent_version"),
+		ForeignKeyConstraint(["child", "child_version"], ["version.part_number", "version.number"],
+			name="fk_bomlink_child_version"),
+		CheckConstraint("quantity > 0", name="ck_bomlink_positive_quantity"),
+		CheckConstraint("parent <> child", name="ck_bomlink_distinct_parts"),
+	)
+	parent: str = Field(primary_key=True)
+	parent_version: int = Field(primary_key=True)
+	child: str = Field(primary_key=True, index=True)
+	child_version: int
+	quantity: int
+	position: int

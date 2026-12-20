@@ -1,0 +1,17 @@
+name: pdm-staging
+
+services:
+  api:
+    build: .
+    environment:
+      DB_URL: sqlite:////data/pdm.db
+      VAULT_DIR: /data/vault
+      PDM_ENV: production
+    ports:
+      - "127.0.0.1:${PDM_STAGING_PORT:-18080}:8000"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+
+volumes:
+  data:

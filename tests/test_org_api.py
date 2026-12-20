@@ -58,20 +58,26 @@ def test_provisioned_catalog_and_part_validation(client, test_env):
         ({"project": "EMPTY"}, "Unknown subassembly"),
         ({"category": "MISSING"}, "Unknown category"),
         ({"kind": "fixture"}, "Unknown kind"),
+        ({"description": ""}, "Description is required"),
+        ({"description": " \t\n\u2003"}, "Description is required"),
+        ({"description": " -- !!! -- "}, "Description must produce a nonempty slug"),
+        ({"description": f"{'a' * 59} ! b"}, "Description slug must be at most 60 characters"),
     ):
         response = client.post("/parts", headers=ENGINEER, json={**body, **change})
         assert response.status_code == 400
         assert response.json() == {"detail": detail}
-
-    assert allocation_state() == before
+        assert allocation_state() == before
 
     response = client.post("/parts", headers=ENGINEER, json=body)
     assert response.status_code == 201, response.text
     assert response.json() == {
-        "number": "TEST-ORG-FIX-0001",
-        "file_name": "TEST-ORG-FIX-0001_Mount",
+        "key": "TEST-ORG-FIX-0001",
         "folder": "TEST-ORG/Sensor-mounts",
+        "latest_version": None,
     }
+    duplicate = client.post("/parts", headers=ENGINEER, json=body)
+    assert duplicate.status_code == 201, duplicate.text
+    assert duplicate.json()["key"] == "TEST-ORG-FIX-0002"
     detail = client.get("/parts/TEST-ORG-FIX-0001", headers=VIEWER).json()
     assert detail["locked_by"] == USERS[0][0]
     checked_in = client.post(
@@ -83,6 +89,36 @@ def test_provisioned_catalog_and_part_validation(client, test_env):
         download = client.get(f"/parts/TEST-ORG-FIX-0001/versions/1/{which}", headers=VIEWER)
         assert download.content == content
         assert download.headers["content-disposition"] == f'attachment; filename="TEST-ORG-FIX-0001_Mount{extension}"'
+
+
+def test_description_slug_at_limit_is_used_for_create_and_download(client):
+    from sqlmodel import Session
+
+    from db import engine
+    from models import Part
+
+    description = f"  {'a' * 58} ... b !!!  "
+    body = {"project": "GB4", "subassembly": "Pan base", "category": "MEC",
+            "kind": "part", "description": description}
+    created = client.post("/parts", headers=ENGINEER, json=body)
+    assert created.status_code == 201, created.text
+    key = created.json()["key"]
+    stem = f"{key}_{'a' * 58}-b"
+    assert created.json() == {"key": key, "folder": "GB4/Pan-base", "latest_version": None}
+    with Session(engine) as session:
+        part = session.get(Part, key)
+        assert part.file_stem == stem
+        assert part.description == description
+
+    checked_in = client.post(
+        f"/parts/{key}/checkin", headers=ENGINEER,
+        files={"native": ("input.SLDPRT", b"part"), "step": ("input.step", b"step")},
+    )
+    assert checked_in.status_code == 200, checked_in.text
+    for which, extension in (("native", ".SLDPRT"), ("step", ".step")):
+        download = client.get(f"/parts/{key}/versions/1/{which}", headers=VIEWER)
+        assert download.status_code == 200
+        assert download.headers["content-disposition"] == f'attachment; filename="{stem}{extension}"'
 
 
 @pytest.mark.parametrize(("args", "message"), [
@@ -117,11 +153,11 @@ def test_failed_creator_checkout_rolls_back_part_and_counter(client):
     with Session(engine) as session:
         counter = session.get(Counter, "GB4-PUR")
         before = counter.next_value if counter else None
-    number = f"GB4-PUR-{before or 1:04d}"
+    key = f"GB4-PUR-{before or 1:04d}"
 
     def invalidate_checkout(session, flush_context, instances):
         for row in session.new:
-            if isinstance(row, Lock) and row.part_number == number:
+            if isinstance(row, Lock) and row.part_number == key:
                 row.holder = "missing@example.invalid"
 
     event.listen(Session, "before_flush", invalidate_checkout)
@@ -134,11 +170,11 @@ def test_failed_creator_checkout_rolls_back_part_and_counter(client):
     with Session(engine) as session:
         counter = session.get(Counter, "GB4-PUR")
         assert (counter.next_value if counter else None) == before
-        assert session.get(Part, number) is None
-        assert session.get(Lock, number) is None
+        assert session.get(Part, key) is None
+        assert session.get(Lock, key) is None
     response = client.post("/parts", headers=ENGINEER, json=body)
     assert response.status_code == 201, response.text
-    assert response.json()["number"] == number
+    assert response.json()["key"] == key
 
 
 def test_same_subassembly_name_is_allowed_in_multiple_projects(migrated_db):
@@ -148,7 +184,7 @@ def test_same_subassembly_name_is_allowed_in_multiple_projects(migrated_db):
         assert result.returncode == 0, result.stderr
 
 
-def test_concurrent_allocations_and_independent_prefixes(client):
+def test_concurrent_same_descriptions_allocate_independent_prefixes(client):
     from sqlmodel import Session
 
     from db import engine
@@ -174,24 +210,24 @@ def test_concurrent_allocations_and_independent_prefixes(client):
 
     with ThreadPoolExecutor(max_workers=count) as pool:
         responses = list(pool.map(create, range(count)))
-    assert all(response.status_code == 201 for response in responses)
-    numbers = sorted(response.json()["number"] for response in responses)
-    assert numbers == [f"PARALLEL-MEC-{serial:04d}" for serial in range(1, count + 1)]
-
-    for number in numbers:
-        assert client.get(f"/parts/{number}", headers=ENGINEER).json()["locked_by"] == USERS[0][0]
+    assert [response.status_code for response in responses] == [201] * count
+    keys = sorted(response.json()["key"] for response in responses)
+    assert keys == [f"PARALLEL-MEC-{serial:04d}" for serial in range(1, count + 1)]
+    key = keys[0]
+    assert client.get(f"/parts/{key}", headers=ENGINEER).json()["locked_by"] == USERS[0][0]
 
     alternate = client.post("/parts", headers=ENGINEER, json={**body, "category": "ELE"})
     assert alternate.status_code == 201, alternate.text
-    assert alternate.json()["number"] == "PARALLEL-ELE-0001"
+    assert alternate.json()["key"] == "PARALLEL-ELE-0001"
     other_project = client.post("/parts", headers=ENGINEER, json={**body, "project": "PARALLEL-OTHER"})
     assert other_project.status_code == 201, other_project.text
-    assert other_project.json()["number"] == "PARALLEL-OTHER-MEC-0001"
+    assert other_project.json()["key"] == "PARALLEL-OTHER-MEC-0001"
     with Session(engine) as session:
         assert session.get(Counter, "PARALLEL-MEC").next_value == count + 1
         assert session.get(Counter, "PARALLEL-ELE").next_value == 2
         assert session.get(Counter, "PARALLEL-OTHER-MEC").next_value == 2
 
-    assert client.post(f"/parts/{numbers[0]}/undo-checkout", headers=ENGINEER).status_code == 200
+    assert client.post(f"/parts/{key}/undo-checkout", headers=ENGINEER).status_code == 200
     newest = client.post("/parts", headers=ENGINEER, json=body)
-    assert newest.json()["number"] == f"PARALLEL-MEC-{count + 1:04d}"
+    assert newest.status_code == 201, newest.text
+    assert newest.json()["key"] == f"PARALLEL-MEC-{count + 1:04d}"

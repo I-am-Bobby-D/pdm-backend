@@ -8,14 +8,7 @@ from tempfile import mkdtemp
 
 import pytest
 
-from conftest import REPO_ROOT
-
-
-def alembic(env, *args, check=True):
-    return subprocess.run(
-        [sys.executable, "-m", "alembic", *args],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=check,
-    )
+from conftest import REPO_ROOT, alembic
 
 
 @pytest.fixture
@@ -64,8 +57,7 @@ def test_organization_backfills_and_preserves_legacy_data(legacy):
     tables = ("user", "version", "lock", "bomlink")
     original_records = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
 
-    alembic(env, "upgrade", "head")
-    alembic(env, "check")
+    alembic(env, "upgrade", "0002_organization")
     assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     assert db.execute(f"SELECT {part_fields} FROM part ORDER BY number").fetchall() == original_parts
@@ -131,15 +123,25 @@ def test_organization_preflight_leaves_legacy_data_untouched(legacy, sql, diagno
     db.execute(sql)
     db.commit()
     before = list(db.iterdump())
-    result = alembic(env, "upgrade", "head", check=False)
+    result = alembic(env, "upgrade", "0002_organization", check=False)
     assert result.returncode != 0
     assert diagnostic in result.stderr
     assert list(db.iterdump()) == before
 
 
+def test_bom_migration_preserves_unversioned_links_on_refusal(legacy):
+    db, env = legacy
+    alembic(env, "upgrade", "0002_organization")
+    before = list(db.iterdump())
+    result = alembic(env, "upgrade", "head", check=False)
+    assert result.returncode != 0
+    assert "requires an empty bomlink table" in result.stderr
+    assert list(db.iterdump()) == before
+
+
 def test_fresh_database_upgrade_seeds_original_catalog(migrated_db):
     path, env = migrated_db
-    assert alembic(env, "current").stdout.strip() == "0002_organization (head)"
+    assert alembic(env, "current").stdout.strip() == "0004_user_admin (head)"
     alembic(env, "check")
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
@@ -157,13 +159,23 @@ def test_fresh_database_upgrade_seeds_original_catalog(migrated_db):
         assert db.execute("SELECT COUNT(*) FROM part").fetchone() == (0,)
 
 
+def test_empty_bom_migration_round_trips(migrated_db):
+    path, env = migrated_db
+    with closing(sqlite3.connect(path)) as db:
+        alembic(env, "downgrade", "0002_organization")
+        assert [column[1] for column in db.execute("PRAGMA table_info(bomlink)")] == ["parent", "child", "quantity"]
+        alembic(env, "upgrade", "head")
+        alembic(env, "check")
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
 def test_part_configuration_foreign_keys(migrated_db):
     path, _ = migrated_db
     with closing(sqlite3.connect(path)) as db:
         db.execute("PRAGMA foreign_keys=ON")
         with db:
             db.execute("INSERT INTO project VALUES ('OTHER', 'Other')")
-            db.execute("INSERT INTO user VALUES ('migration@example.invalid', 'Engineer', 'engineer')")
+            db.execute("INSERT INTO user (login, name, role) VALUES ('migration@example.invalid', 'Engineer', 'engineer')")
         sql = """
             INSERT INTO part (number, project, subassembly, kind, description, created_by,
                               created_at, category, file_stem)
@@ -176,9 +188,10 @@ def test_part_configuration_foreign_keys(migrated_db):
         assert db.execute("SELECT COUNT(*) FROM part").fetchone() == (0,)
 
 
-def test_migrated_naming_and_history_survive_application_restart(legacy, testclient_socket):
-    db, env = legacy
-    alembic(env, "upgrade", "head")
+def test_versioned_bom_and_naming_survive_application_restart(migrated_db, testclient_socket):
+    path, env = migrated_db
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO user (login, name, role) VALUES ('migration@example.invalid', 'Engineer', 'engineer')")
     script = """
 import json
 import sys
@@ -186,64 +199,38 @@ from fastapi.testclient import TestClient
 from main import app
 
 headers = {"Tailscale-User-Login": "migration@example.invalid"}
-legacy = "GB4-MEC-0009"
-assigned = "GB4-MEC-0010"
+assembly = "GB4-ASM-0001"
+child = "GB4-MEC-0001"
 body = {"project": "GB4", "subassembly": "Pan base", "category": "MEC",
         "kind": "part", "description": "New + bracket"}
 with TestClient(app, headers=headers) as client:
-    catalog = client.get("/projects").json()
-    assert catalog["LONG-PROJ"] == ["Optics & mounts"]
-    assert {"code": "MEC", "name": "Mechanical"} in client.get("/categories").json()
     if sys.argv[1] == "allocate":
         response = client.post("/parts", json=body)
         assert response.status_code == 201, response.text
-        assert response.json() == {
-            "number": assigned,
-            "file_name": f"{assigned}_New-bracket",
-            "folder": "GB4/Pan-base",
-        }
-        other = client.post("/parts", json={
-            **body, "project": "LONG-PROJ", "subassembly": "Optics & mounts", "category": "ELE",
-        })
-        assert other.status_code == 201, other.text
-        assert other.json()["number"] == "LONG-PROJ-ELE-0003"
-    else:
-        detail = client.get(f"/parts/{assigned}").json()
-        assert detail["part"]["description"] == "Edited after first process"
-        assert detail["locked_by"] == "migration@example.invalid"
-        response = client.post(f"/parts/{assigned}/checkin", files={"native": ("new.SLDPRT", b"new")})
+        assert response.json()["key"] == child
+        response = client.post("/parts", json={**body, "category": "ASM", "kind": "assembly", "description": "Frame"})
+        assert response.status_code == 201, response.text
+        assert response.json()["key"] == assembly
+        response = client.post(f"/parts/{child}/checkin", files={"native": ("new.SLDPRT", b"new")})
         assert response.status_code == 200, response.text
-        download = client.get(f"/parts/{assigned}/versions/1/native")
-        assert download.headers["content-disposition"] == f'attachment; filename="{assigned}_New-bracket.SLDPRT"'
+        response = client.post(f"/parts/{assembly}/checkin", files={"native": ("frame.SLDASM", b"frame")},
+                               data={"children": json.dumps([{"child": child, "version": 1, "quantity": 2}])})
+        assert response.status_code == 200, response.text
+    else:
+        detail = client.get(f"/parts/{child}").json()
+        assert detail["part"]["description"] == "Edited after first process"
+        assert detail["part"]["key"] == child
+        download = client.get(f"/parts/{child}/versions/1/native")
+        assert download.headers["content-disposition"] == 'attachment; filename="GB4-MEC-0001_New-bracket.SLDPRT"'
         assert download.content == b"new"
         response = client.post("/parts", json=body)
         assert response.status_code == 201, response.text
-        assert response.json()["number"] == "GB4-MEC-0011"
-
-        versions = client.get(f"/parts/{legacy}/versions")
-        assert [entry["number"] for entry in versions.json()] == [2, 1]
-        for version, which, extension, content in (
-            (1, "native", ".SLDASM", b"historical native"),
-            (1, "step", ".step", b"historical step"),
-            (2, "native", ".SLDASM", b"updated native"),
-        ):
-            download = client.get(f"/parts/{legacy}/versions/{version}/{which}")
-            assert download.content == content
-            assert download.headers["content-disposition"] == (
-                f'attachment; filename="{legacy}_Legacy-bracket{extension}"'
-            )
-        where_used = client.get("/parts/LONG-PROJ-PUR-10000/where-used")
-        assert where_used.json() == [{"assembly": legacy, "quantity": 3}]
-        assert client.post(f"/parts/{legacy}/checkout").status_code == 200
-        response = client.post(
-            f"/parts/{legacy}/checkin", files={"native": ("assembly.SLDASM", b"third")},
-            data={"children": json.dumps([{"child": "LONG-PROJ-ELE-0002", "quantity": 2}])},
-        )
-        assert response.status_code == 200, response.text
-        assert response.json() == {"version": 3}
-        assert client.get("/parts/LONG-PROJ-PUR-10000/where-used").json() == []
-        assert client.get("/parts/LONG-PROJ-ELE-0002/where-used").json() == [
-            {"assembly": legacy, "quantity": 2}
+        assert response.json()["key"] == "GB4-MEC-0002"
+        assert client.get(f"/parts/{assembly}/versions/1/children").json() == [
+            {"child": child, "version": 1, "quantity": 2}
+        ]
+        assert client.get(f"/parts/{child}/where-used").json() == [
+            {"assembly": assembly, "assembly_version": 1, "child_version": 1, "quantity": 2}
         ]
 """
     for phase in ("allocate", "restart"):
@@ -253,8 +240,13 @@ with TestClient(app, headers=headers) as client:
         )
         assert result.returncode == 0, result.stderr
         if phase == "allocate":
-            with db:
-                db.execute("UPDATE part SET description = 'Edited after first process' WHERE number = 'GB4-MEC-0010'")
-        assert db.execute("SELECT file_stem FROM part WHERE number = 'GB4-MEC-0010'").fetchone() == (
-            "GB4-MEC-0010_New-bracket",
-        )
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE part SET description = 'Edited after first process' WHERE number = 'GB4-MEC-0001'")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT parent, parent_version, child, child_version, quantity FROM bomlink").fetchall() == [
+            ("GB4-ASM-0001", 1, "GB4-MEC-0001", 1, 2),
+        ]
+        db.execute("PRAGMA foreign_keys=ON")
+        for column in ("parent_version", "child_version"):
+            with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"), db:
+                db.execute(f"UPDATE bomlink SET {column} = 2")
